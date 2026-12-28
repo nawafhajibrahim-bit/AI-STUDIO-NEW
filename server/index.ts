@@ -145,4 +145,4 @@ app.post<{ Body: { prompt: string; width: number; height: number; steps?: number
 })
 
 await loadJobs()
-await app.listen({ host: '127.0.0.1', port: 4191 })
+await app.listen({ host: '127.0.0.1', port: 4391 })

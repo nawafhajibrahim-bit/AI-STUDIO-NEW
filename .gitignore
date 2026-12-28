@@ -1,6 +1,9 @@
 node_modules/
 dist/
+server-dist/
 .env
 .env.*
 data/search-keys.json
 data/models/
+ai-studio.log
+ai-studio-error.log

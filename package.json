@@ -4,11 +4,12 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -k \"vite\" \"tsx watch server/index.ts\"",
+    "dev": "npm run build:server && concurrently -k \"vite --config vite.launcher.config.ts\" \"node server-dist/index.js\"",
     "dev:web": "vite",
-    "dev:server": "tsx watch server/index.ts",
+    "dev:server": "npm run build:server && node server-dist/index.js",
+    "build:server": "tsc -p tsconfig.server.json",
     "build": "tsc -b && vite build",
-    "start": "tsx server/index.ts",
+    "start": "npm run build:server && node server-dist/index.js",
     "test": "vitest run"
   },
   "dependencies": {
