@@ -1,5 +1,6 @@
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
+import fastifyStatic from '@fastify/static'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
@@ -12,10 +13,13 @@ const execFileAsync = promisify(execFile)
 const root = resolve(process.cwd(), 'data')
 const modelsRoot = join(root, 'models')
 const runtimeRoot = join(root, 'runtime')
+const outputsRoot = join(root, 'outputs')
 const jobsFile = join(root, 'downloads.json')
 const setupFile = join(root, 'local-ai.json')
 const app = Fastify({ logger: true })
 await app.register(cors, { origin: /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/ })
+await mkdir(outputsRoot, { recursive: true })
+await app.register(fastifyStatic, { root: outputsRoot, prefix: '/api/outputs/' })
 
 type Gpu = { name: string; memoryMB?: number; vendor: 'nvidia' | 'amd' | 'intel' | 'unknown' }
 type DownloadJob = { id: string; name: string; url: string; fileName: string; kind?: 'engine' | 'model' | 'custom'; state: 'queued' | 'downloading' | 'paused' | 'complete' | 'failed'; received: number; total?: number; error?: string; sha256?: string; startedAt: string }
@@ -126,6 +130,18 @@ app.post<{ Body: { width: number; height: number; steps?: number } }>('/api/gene
   if (width < 256 || height < 256 || width % 64 || height % 64) return reply.code(400).send({ ok: false, message: 'استخدم أبعاداً من مضاعفات 64 وبحد أدنى 256.' })
   if (pixels > safePixels * 1.35) return reply.code(422).send({ ok: false, message: `قد تمتلئ ذاكرة البطاقة بهذا الحجم. الإعداد الآمن: ${info.safeSize}×${info.safeSize}.`, recommendation: info })
   return { ok: true, estimate: { pixels, steps }, recommendation: info }
+})
+app.post<{ Body: { prompt: string; width: number; height: number; steps?: number } }>('/api/generation/local', async (request, reply) => {
+  const { prompt, width, height, steps = 20 } = request.body
+  const setup = await readSetup(); if (!setup.enginePath || !setup.modelPath || !setup.test?.ok) return reply.code(409).send({ message: 'أكمل الإعداد واختبار التوليد الصغير من إدارة النماذج أولاً.' })
+  const info = recommendation(await detectWindowsGpus()); if (!prompt.trim()) return reply.code(400).send({ message: 'اكتب وصف الصورة أولاً.' })
+  if (width < 256 || height < 256 || width % 64 || height % 64 || width * height > info.safeSize ** 2 * 1.35) return reply.code(422).send({ message: `استخدم المقاس الآمن المقترح ${info.safeSize}×${info.safeSize} أو أقل.` })
+  const fileName = `design-${Date.now()}.png`; const output = join(outputsRoot, fileName)
+  try {
+    await execFileAsync(setup.enginePath, ['-m', setup.modelPath, '-p', prompt.trim(), '-W', String(width), '-H', String(height), '--steps', String(Math.min(steps, 40)), '-o', output], { windowsHide: true, timeout: 600_000, maxBuffer: 1024 * 1024 })
+    const image = await stat(output); if (image.size < 100) throw new Error('لم ينتج المحرك صورة صالحة.')
+    return { ok: true, imageUrl: `/api/outputs/${fileName}` }
+  } catch (error) { return reply.code(500).send({ message: `تعذر توليد الصورة: ${error instanceof Error ? error.message : 'خطأ غير معروف'}`.slice(0, 700) }) }
 })
 
 await loadJobs()

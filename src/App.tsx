@@ -17,16 +17,23 @@ export default function App() {
   const [hardware, setHardware] = useState<Hardware | null>(null)
   const [size, setSize] = useState(512)
   const [notice, setNotice] = useState('')
+  const [prompt, setPrompt] = useState('')
+  const [imageUrl, setImageUrl] = useState('')
+  const [working, setWorking] = useState(false)
   const [modelsOpen, setModelsOpen] = useState(false)
   useEffect(() => { fetch('/api/hardware').then(r => r.json()).then(setHardware).catch(() => setNotice('شغّل الخادم المحلي لإظهار حالة البطاقة.')) }, [])
   const check = async () => {
     const res = await fetch('/api/generation/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ width: size, height: size }) })
     const data = await res.json(); setNotice(data.ok ? 'الإعداد مناسب. يمكنك بدء التوليد بأمان.' : data.message)
   }
+  const generate = async () => {
+    setWorking(true); setNotice('جارٍ إرسال المهمة للمحرك المحلي… قد تستغرق الصورة الأولى وقتاً أطول.'); setImageUrl('')
+    try { const res = await fetch('/api/generation/local', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, width: size, height: size, steps: 20 }) }); const data = await res.json(); if (!res.ok) throw new Error(data.message); setImageUrl(data.imageUrl); setNotice('اكتمل التوليد محلياً. يمكنك تصدير النتيجة أو إرسالها لقسم آخر.') } catch (error) { setNotice(error instanceof Error ? error.message : 'تعذر إنشاء الصورة.') } finally { setWorking(false) }
+  }
   return <main>
     <aside><div className="brand"><span>✦</span><div>AI Sign<br /><small>AD STUDIO</small></div></div><nav>{sections.map(s => <button className={section === s.id ? 'selected' : ''} onClick={() => setSection(s.id)} key={s.id}><b>{s.icon}</b><span>{s.title}<small>{s.sub}</small></span></button>)}</nav><div className="local"><i /> يعمل محلياً على جهازك</div></aside>
     <div className="content"><header><div><p>مساحة العمل</p><h1>{sections.find(x => x.id === section)?.title}</h1></div><button className="outline">؟ مساعدة سريعة</button></header>
-      {section === 'generate' ? <section className="grid"><div className="card creator"><label>صف الصورة التي تريدها</label><textarea placeholder="مثال: لوحة إعلانية أنيقة لمطعم برجر، إضاءة دافئة، مساحة للنص، جودة للطباعة" /><div className="options"><label>المحرك <select><option>تلقائي — الأفضل لجهازي</option><option>محلي</option><option>سحابي</option></select></label><label>المقاس <select value={size} onChange={e => setSize(Number(e.target.value))}><option value="384">384 × 384 — خفيف</option><option value="512">512 × 512 — موصى به</option><option value="768">768 × 768 — أعلى</option><option value="1024">1024 × 1024 — ثقيل</option></select></label></div><button className="primary" onClick={check}>تحقّق ثم أنشئ الصورة ←</button>{notice && <p className="notice">{notice}</p>}</div><HardwareCard data={hardware} openModels={() => setModelsOpen(true)} /></section> : <Placeholder section={section} />}
+      {section === 'generate' ? <section className="grid"><div className="card creator"><label>صف الصورة التي تريدها</label><textarea value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="مثال: لوحة إعلانية أنيقة لمطعم برجر، إضاءة دافئة، مساحة للنص، جودة للطباعة" /><div className="options"><label>المحرك <select><option>تلقائي — الأفضل لجهازي</option><option>محلي</option></select></label><label>المقاس <select value={size} onChange={e => setSize(Number(e.target.value))}><option value="384">384 × 384 — خفيف</option><option value="512">512 × 512 — موصى به</option><option value="768">768 × 768 — أعلى</option><option value="1024">1024 × 1024 — ثقيل</option></select></label></div><button className="primary" onClick={generate} disabled={working}>{working ? 'جارٍ الإنشاء…' : 'أنشئ الصورة محلياً ←'}</button><button className="text-button" onClick={check}>فحص المقاس فقط</button>{notice && <p className="notice">{notice}</p>}{imageUrl && <img className="result" src={imageUrl} alt="نتيجة مولدة محلياً" />}</div><HardwareCard data={hardware} openModels={() => setModelsOpen(true)} /></section> : <Placeholder section={section} />}
       <section className="flow"><span>بعد الانتهاء:</span><button>تصدير الصورة</button><em>أو</em><button>إرسال إلى قسم آخر ←</button></section>
     </div>
     {modelsOpen && <ModelManager close={() => setModelsOpen(false)} />}
