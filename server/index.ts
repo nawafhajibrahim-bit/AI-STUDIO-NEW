@@ -105,8 +105,12 @@ app.post('/api/local-ai/install', async (_request, reply) => {
 })
 app.post('/api/local-ai/test', async (_request, reply) => {
   const setup = await readSetup(); if (!setup.enginePath || !setup.modelPath) return reply.code(409).send({ message: 'أكمل تنزيل المحرك والنموذج أولاً.' })
-  try { const { stdout, stderr } = await execFileAsync(setup.enginePath, ['--help'], { windowsHide: true, timeout: 20_000 }); setup.test = { ok: true, message: (stdout || stderr || 'تم فحص المحرك بنجاح.').slice(0, 160), at: new Date().toISOString() } }
-  catch (error) { setup.test = { ok: false, message: error instanceof Error ? error.message : 'فشل اختبار المحرك.', at: new Date().toISOString() } }
+  try {
+    const output = join(root, 'test-generation.png'); await mkdir(root, { recursive: true })
+    await execFileAsync(setup.enginePath, ['-m', setup.modelPath, '-p', 'a simple blue circle on a white background', '-W', '256', '-H', '256', '--steps', '1', '-o', output], { windowsHide: true, timeout: 300_000, maxBuffer: 1024 * 1024 })
+    const image = await stat(output); if (image.size < 100) throw new Error('لم ينتج المحرك ملف صورة صالحاً.')
+    setup.test = { ok: true, message: 'نجح اختبار توليد صغير على الإعداد المحلي. المحرك جاهز للاستخدام.', at: new Date().toISOString() }
+  } catch (error) { setup.test = { ok: false, message: `فشل اختبار التوليد: ${error instanceof Error ? error.message : 'خطأ غير معروف'}`.slice(0, 500), at: new Date().toISOString() } }
   await saveSetup(setup); return { setup }
 })
 app.post<{ Body: { name: string; url: string; fileName: string; sha256?: string } }>('/api/models/download', async (request, reply) => {
