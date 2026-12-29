@@ -101,7 +101,7 @@ export default function App() {
 }
 
 function Generate({ hardware, activeArtwork, activeArtName, onOpenModels, onSendTo, onDownload, onCreated }: { hardware: Hardware | null; activeArtwork: string; activeArtName: string; onOpenModels: () => void; onSendTo: (section: 'enhance' | 'editor' | 'layout') => void; onDownload: (url?: string, name?: string) => void; onCreated: (url: string, name: string) => void }) {
-  const [prompt, setPrompt] = useState(''); const [autoTranslate, setAutoTranslate] = useState(true); const [autoFetchRef, setAutoFetchRef] = useState(false); const [size, setSize] = useState(512); const [steps, setSteps] = useState(18); const [working, setWorking] = useState(false); const [notice, setNotice] = useState(''); const [imageUrl, setImageUrl] = useState('')
+  const [prompt, setPrompt] = useState(''); const [autoTranslate, setAutoTranslate] = useState(false); const [autoFetchRef, setAutoFetchRef] = useState(false); const [size, setSize] = useState(512); const [steps, setSteps] = useState(18); const [working, setWorking] = useState(false); const [notice, setNotice] = useState(''); const [imageUrl, setImageUrl] = useState('')
   const [models, setModels] = useState<LocalModelInfo[]>([])
   const [selectedModel, setSelectedModel] = useState('')
   const [autoModelFile, setAutoModelFile] = useState('')

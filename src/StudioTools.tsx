@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { getEffectiveDpi } from './printSizing'
 
 type Source = 'edited' | 'enhanced' | 'print'
 type Item = { id: string; name: string; url: string; createdAt: string; source: string; favorite: boolean }
@@ -269,7 +270,7 @@ export function PrintLayout(props: SharedProps) {
   const { url, name, onSave, onChooseLibrary, onToast } = props
   const [widthCm, setWidthCm] = useState(30); const [heightCm, setHeightCm] = useState(20); const [dpi, setDpi] = useState(150); const [fit, setFit] = useState<'contain' | 'cover'>('cover'); const [bleed, setBleed] = useState(false); const [busy, setBusy] = useState(false); const [sourceSize, setSourceSize] = useState<{ w: number; h: number } | null>(null)
   useEffect(() => { let active = true; if (url) loadImage(url).then(img => { if (active) setSourceSize({ w: img.naturalWidth, h: img.naturalHeight }) }).catch(() => setSourceSize(null)); return () => { active = false } }, [url])
-  const effectiveDpi = useMemo(() => sourceSize ? Math.round(Math.min(sourceSize.w / (widthCm / 2.54), sourceSize.h / (heightCm / 2.54))) : 0, [sourceSize, widthCm, heightCm])
+  const effectiveDpi = useMemo(() => sourceSize ? getEffectiveDpi(sourceSize.w, sourceSize.h, widthCm, heightCm, fit) : 0, [sourceSize, widthCm, heightCm, fit])
   const exportPrint = async () => {
     setBusy(true)
     try {
@@ -281,21 +282,49 @@ export function PrintLayout(props: SharedProps) {
       const pad = limit < 1 ? Math.round(bleedPx * limit) : bleedPx; const innerW = canvas.width - pad * 2; const innerH = canvas.height - pad * 2
       const ratio = fit === 'cover' ? Math.max(innerW / image.naturalWidth, innerH / image.naturalHeight) : Math.min(innerW / image.naturalWidth, innerH / image.naturalHeight)
       const drawW = image.naturalWidth * ratio; const drawH = image.naturalHeight * ratio; ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; ctx.drawImage(image, pad + (innerW - drawW) / 2, pad + (innerH - drawH) / 2, drawW, drawH)
-      const data = imageData(canvas, 'image/jpeg', .92); const suffix = `${widthCm}x${heightCm}cm-${dpi}dpi`; const item = await onSave(data, `${name || 'تصميم'}-طباعة-${suffix}`, 'print'); downloadData(data, item.name); onToast(`أُنشئت نسخة الطباعة ${canvas.width}×${canvas.height} px وحُفظت في مكتبتك.`)
+      const actualDpi = Math.round(Math.min((canvas.width - pad * 2) / (widthCm / 2.54), (canvas.height - pad * 2) / (heightCm / 2.54)))
+      const data = imageData(canvas, 'image/jpeg', .92); const suffix = `${widthCm}x${heightCm}cm-${actualDpi}dpi`; const item = await onSave(data, `${name || 'تصميم'}-طباعة-${suffix}`, 'print'); downloadData(data, item.name); onToast(`أُنشئت نسخة الطباعة ${canvas.width}×${canvas.height} px بدقة إخراج تقارب ${actualDpi} DPI وحُفظت في مكتبتك.`)
     } catch (error) { onToast(error instanceof Error ? error.message : 'تعذر تجهيز نسخة الطباعة.') } finally { setBusy(false) }
   }
   if (!url) return <NoImage onChooseLibrary={onChooseLibrary} onToast={onToast} />
-  return <section className="tool-grid"><div className="card tool-card"><div className="section-kicker">تصدير لملف صورة · أبعاد فعلية</div><h2>حدد مقاس العمل</h2><div className="tool-row"><label>العرض (سم)<input type="number" min="2" max="300" value={widthCm} onChange={e => setWidthCm(Math.max(2, Math.min(300, Number(e.target.value) || 2)))} /></label><label>الارتفاع (سم)<input type="number" min="2" max="300" value={heightCm} onChange={e => setHeightCm(Math.max(2, Math.min(300, Number(e.target.value) || 2)))} /></label></div><div className="tool-row"><label>دقة الملف<select value={dpi} onChange={e => setDpi(Number(e.target.value))}><option value={72}>72 DPI · معاينة رقمية</option><option value={150}>150 DPI · لافتة/ملصق</option><option value={300}>300 DPI · مطبوع قريب</option></select></label><label>ملاءمة الصورة<select value={fit} onChange={e => setFit(e.target.value as typeof fit)}><option value="cover">ملء الإطار · قص الأطراف</option><option value="contain">احتواء كامل · قد تظهر حواف بيضاء</option></select></label></div><label className="check-row"><input type="checkbox" checked={bleed} onChange={e => setBleed(e.target.checked)} /> إضافة نزف 3 مم حول التصميم للطباعة والقص</label><div className={`resolution ${effectiveDpi >= 150 ? 'good' : 'warn'}`}><b>الدقة الفعلية للصورة المصدر عند هذا المقاس: {effectiveDpi || '—'} DPI</b><span>{effectiveDpi >= 250 ? 'مناسبة لطباعة قريبة عالية الجودة.' : effectiveDpi >= 150 ? 'مناسبة غالباً للافتات التي تُشاهد من مسافة.' : 'منخفضة للتفاصيل الدقيقة؛ قلّل مقاس الطباعة أو استخدم مصدرًا أكبر.'}</span></div><button className="primary" disabled={busy} onClick={exportPrint}>{busy ? 'جارٍ التجهيز…' : 'أنشئ ملف الطباعة ونزّله'}</button><p className="helper-note">المقاس بالبكسل الناتج يستهدف أبعادك وDPI المحدد، لكن تكبير المصدر لا يضيف تفاصيل جديدة. حد حجم الملف يساوي 18 ميغابكسل لحماية الجهاز. أبلغ المطبعة بالأبعاد بالسنتيمتر، وراجع إعداد القص والنزف معها.</p></div><div className="card preview-card"><h3>معاينة النسبة</h3><div className="print-preview" style={{ aspectRatio: `${widthCm}/${heightCm}` }}><img src={url} alt="معاينة التخطيط" style={{ objectFit: fit }} /></div><small>الأصل: {sourceSize ? `${sourceSize.w} × ${sourceSize.h} px` : 'جارٍ قراءة الأبعاد'} · {widthCm} × {heightCm} سم</small><div className="print-tip"><b>عن DPI</b><p>300 DPI مناسب للمواد الصغيرة التي تُقرأ عن قرب؛ 150 DPI غالبًا يكفي للملصقات واللافتات متوسطة/كبيرة المقاس. أكّد مواصفات الملف النهائي مع المطبعة قبل الإنتاج.</p></div></div></section>
+  return <section className="tool-grid"><div className="card tool-card"><div className="section-kicker">تصدير لملف صورة · أبعاد فعلية</div><h2>حدد مقاس العمل</h2><div className="tool-row"><label>العرض (سم)<input type="number" min="2" max="300" value={widthCm} onChange={e => setWidthCm(Math.max(2, Math.min(300, Number(e.target.value) || 2)))} /></label><label>الارتفاع (سم)<input type="number" min="2" max="300" value={heightCm} onChange={e => setHeightCm(Math.max(2, Math.min(300, Number(e.target.value) || 2)))} /></label></div><div className="tool-row"><label>دقة الملف<select value={dpi} onChange={e => setDpi(Number(e.target.value))}><option value={72}>72 DPI · معاينة رقمية</option><option value={150}>150 DPI · لافتة/ملصق</option><option value={300}>300 DPI · مطبوع قريب</option></select></label><label>ملاءمة الصورة<select value={fit} onChange={e => setFit(e.target.value as typeof fit)}><option value="cover">ملء الإطار · قص الأطراف</option><option value="contain">احتواء كامل · قد تظهر حواف بيضاء</option></select></label></div><label className="check-row"><input type="checkbox" checked={bleed} onChange={e => setBleed(e.target.checked)} /> إضافة نزف 3 مم حول التصميم للطباعة والقص</label><div className={`resolution ${effectiveDpi >= 150 ? 'good' : 'warn'}`}><b>الدقة الفعلية للمصدر بعد الملاءمة عند هذا المقاس: {effectiveDpi || '—'} DPI</b><span>{effectiveDpi >= 250 ? 'مناسبة لطباعة قريبة عالية الجودة.' : effectiveDpi >= 150 ? 'مناسبة غالباً للافتات التي تُشاهد من مسافة.' : 'منخفضة للتفاصيل الدقيقة؛ قلّل مقاس الطباعة أو استخدم مصدرًا أكبر.'}</span></div><button className="primary" disabled={busy} onClick={exportPrint}>{busy ? 'جارٍ التجهيز…' : 'أنشئ ملف الطباعة ونزّله'}</button><p className="helper-note">المقاس بالبكسل الناتج يستهدف أبعادك وDPI المحدد، لكن تكبير المصدر لا يضيف تفاصيل جديدة. حد حجم الملف يساوي 18 ميغابكسل لحماية الجهاز؛ قد يقلل هذا الحد دقة الإخراج الفعلية. الملف JPEG نقطي ولا يضمن تضمين DPI كبيانات وصفية، لذا أبلغ المطبعة بالمقاس بالسنتيمتر والدقة المطلوبة، وراجع معها القص والنزف.</p></div><div className="card preview-card"><h3>معاينة النسبة</h3><div className="print-preview" style={{ aspectRatio: `${widthCm}/${heightCm}` }}><img src={url} alt="معاينة التخطيط" style={{ objectFit: fit }} /></div><small>الأصل: {sourceSize ? `${sourceSize.w} × ${sourceSize.h} px` : 'جارٍ قراءة الأبعاد'} · {widthCm} × {heightCm} سم</small><div className="print-tip"><b>عن DPI</b><p>300 DPI مناسب للمواد الصغيرة التي تُقرأ عن قرب؛ 150 DPI غالبًا يكفي للملصقات واللافتات متوسطة/كبيرة المقاس. أكّد مواصفات الملف النهائي مع المطبعة قبل الإنتاج.</p></div></div></section>
 }
 
 export function Library({ onSelect, onToast, onImport }: { onSelect: (item: Item) => void; onToast: (message: string) => void; onImport: () => void }) {
   const [items, setItems] = useState<Item[]>([]); const [search, setSearch] = useState(''); const [favoritesOnly, setFavoritesOnly] = useState(false); const [loading, setLoading] = useState(true)
-  const refresh = async () => { try { const r = await fetch('/api/library'); const data = await r.json(); if (!r.ok) throw new Error(data.message); setItems(data.items) } catch (error) { onToast(error instanceof Error ? error.message : 'تعذّر تحميل المكتبة.') } finally { setLoading(false) } }
+  const refresh = async () => { try { const r = await fetch('/api/library'); const data = await r.json(); if (!r.ok) throw new Error(data.message); setItems(data.items); return true } catch (error) { onToast(error instanceof Error ? error.message : 'تعذّر تحميل المكتبة.'); return false } finally { setLoading(false) } }
   useEffect(() => { refresh() }, [])
   const shown = items.filter(item => (!favoritesOnly || item.favorite) && item.name.toLocaleLowerCase().includes(search.toLocaleLowerCase()))
-  const favorite = async (item: Item) => { try { await fetch(`/api/library/${item.id}`, { method: 'PATCH', headers, body: JSON.stringify({ favorite: !item.favorite }) }); await refresh() } catch { onToast('تعذر تحديث المفضلة.') } }
-  const rename = async (item: Item) => { const value = window.prompt('اسم الصورة في المكتبة:', item.name); if (!value?.trim()) return; await fetch(`/api/library/${item.id}`, { method: 'PATCH', headers, body: JSON.stringify({ name: value.trim() }) }); await refresh() }
-  const remove = async (item: Item) => { if (!window.confirm(`حذف «${item.name}» من المكتبة ومن ملفات البرنامج؟`)) return; const r = await fetch(`/api/library/${item.id}`, { method: 'DELETE' }); if (r.ok) { onToast('حُذفت الصورة.'); await refresh() } else onToast('تعذر حذف الصورة.') }
+  const favorite = async (item: Item) => {
+    try {
+      const response = await fetch(`/api/library/${item.id}`, { method: 'PATCH', headers, body: JSON.stringify({ favorite: !item.favorite }) })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || 'تعذر تحديث المفضلة.')
+      if (await refresh()) onToast('تم تحديث المفضلة.')
+    } catch (error) { onToast(error instanceof Error ? error.message : 'تعذر تحديث المفضلة.') }
+  }
+  const rename = async (item: Item) => {
+    const value = window.prompt('اسم الصورة في المكتبة (حتى 100 حرف):', item.name)
+    if (!value?.trim()) return
+    try {
+      const response = await fetch(`/api/library/${item.id}`, { method: 'PATCH', headers, body: JSON.stringify({ name: value.trim().slice(0, 100) }) })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.message || 'تعذرت إعادة تسمية الصورة.')
+      if (await refresh()) onToast('تم تحديث اسم الصورة.')
+    } catch (error) { onToast(error instanceof Error ? error.message : 'تعذرت إعادة تسمية الصورة.') }
+  }
+  const remove = async (item: Item) => {
+    if (!window.confirm(`حذف «${item.name}» من المكتبة ومن ملفات البرنامج؟`)) return
+    try {
+      const response = await fetch(`/api/library/${item.id}`, { method: 'DELETE' })
+      if (!response.ok) {
+        const result = await response.json()
+        throw new Error(result.message || 'تعذر حذف الصورة.')
+      }
+      onToast('حُذفت الصورة.')
+      await refresh()
+    } catch (error) { onToast(error instanceof Error ? error.message : 'تعذر حذف الصورة.') }
+  }
   const date = (value: string) => { try { return new Intl.DateTimeFormat('ar', { dateStyle: 'medium' }).format(new Date(value)) } catch { return '' } }
   return <section className="library-page"><div className="library-toolbar card"><div><div className="section-kicker">محفوظة على هذا الجهاز فقط</div><h2>مكتبة التصاميم <small>{items.length} صورة</small></h2></div><div className="library-filters"><input value={search} onChange={e => setSearch(e.target.value)} placeholder="ابحث في المكتبة…" /><label className="check-row"><input type="checkbox" checked={favoritesOnly} onChange={e => setFavoritesOnly(e.target.checked)} /> المفضلة فقط</label><button className="primary" onClick={onImport}>＋ استيراد صورة</button></div></div>{loading ? <div className="card empty-work">جارٍ تحميل المكتبة…</div> : shown.length ? <div className="library-grid">{shown.map(item => <article className="library-item" key={item.id}><button className="thumb-button" title="استخدم الصورة" onClick={() => onSelect(item)}><img src={item.url} alt={item.name} loading="lazy" /></button><div className="library-meta"><b title={item.name}>{item.name}</b><small>{date(item.createdAt)} · {item.source === 'generated' ? 'مولّدة' : item.source === 'imported' ? 'مستوردة' : 'نسخة معدّلة'}</small><div className="library-actions"><button onClick={() => onSelect(item)}>استخدام</button><button aria-label="تبديل المفضلة" onClick={() => favorite(item)}>{item.favorite ? '★' : '☆'}</button><button onClick={() => rename(item)}>إعادة تسمية</button><button onClick={() => remove(item)}>حذف</button></div></div></article>)}</div> : <div className="card empty-work"><div className="empty-mark">♡</div><h2>{items.length ? 'لا توجد نتائج مطابقة' : 'ستظهر صورك هنا'}</h2><p>{items.length ? 'جرّب كلمة بحث أخرى أو ألغِ فلتر المفضلة.' : 'الصور التي تنشئها أو تستوردها والنسخ التي تحفظها من الأقسام الأخرى تظهر تلقائيًا هنا.'}</p><button className="primary" onClick={onImport}>استيراد صورة</button></div>}</section>
 }

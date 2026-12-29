@@ -25,18 +25,17 @@ The application should remain approachable for print-shop users, disclose paid/f
 
 Keep endpoint behavior stable where practical, especially `/api/generation/check`, `/api/generation/local`, `/api/upscaler/status`, `/api/upscaler/install`, and `/api/upscale`.
 
-## Windows-only work that blocks a direct Ubuntu run
+## Linux implementation and validation still required
 
-The current server invokes `powershell.exe` and `dxdiag.exe` to discover GPU/VRAM and uses PowerShell `Expand-Archive`, Windows release assets, and `.exe` paths. These operations need platform adapters, not a superficial UI change.
+The server now has platform helpers in `server/platform.ts` for GPU discovery, binary names, release asset selection, archive extraction, and executable permissions. These code paths are not proof that every Linux distribution, GPU, or driver is supported. In particular, actual engine/upscaler releases, Vulkan runtime dependencies, and hardware inference still need validation on each supported target.
 
-Suggested implementation sequence:
+Before advertising Linux support:
 
-1. Separate platform detection from API routes. Implement Windows and Linux adapters; do not assume a GPU can be identified on every host. On Linux, detect device/vendor/VRAM using reliable available tools and fall back safely when they are missing.
-2. Select official Linux assets for `stable-diffusion.cpp` and Real-ESRGAN NCNN Vulkan, verify archive names/checksums where published, and unpack Linux `.tar.*` assets without relying on PowerShell.
-3. Check Vulkan loader/driver availability and document AMD/NVIDIA prerequisites. Do not claim all GPUs work just because the binary starts.
-4. Keep model downloads and user files inside ignored `data/`; preserve resumable downloads, validation, timeouts, and clear status messages.
-5. Preserve the REST contracts and Arabic messages; gate Windows-only endpoints or give actionable Linux-specific errors while the adapter is incomplete.
-6. Run server/frontend builds and tests on Ubuntu, add platform-adapter tests (mock hardware command outputs), then do a real GPU generation and upscale smoke test on a known Linux driver stack.
+1. Verify the official Linux release assets and their archive layout for `stable-diffusion.cpp` and Real-ESRGAN NCNN Vulkan; check published checksums where available.
+2. Document and test Vulkan loader/driver prerequisites for the target AMD/NVIDIA/Intel hardware. Do not claim compatibility solely because the binary starts.
+3. Keep model downloads and user files inside ignored `data/`; preserve resumable downloads, validation, timeouts, and actionable status messages.
+4. Preserve the REST contracts and Arabic messages, and return platform-specific guidance when a required asset or dependency is unavailable.
+5. Run server/frontend builds and tests on Ubuntu, then do a real GPU generation and upscale smoke test on a known Linux driver stack.
 
 ## Printing and licensing cautions
 
