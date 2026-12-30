@@ -1,11 +1,13 @@
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
 import fastifyStatic from '@fastify/static'
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { createWriteStream } from 'node:fs'
+import { createReadStream, createWriteStream } from 'node:fs'
 import { once } from 'node:events'
 import { mkdir, readFile, rename, stat, writeFile, readdir, rm } from 'node:fs/promises'
+import { cpus, totalmem } from 'node:os'
+import { createServer } from 'node:net'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import {
@@ -33,6 +35,14 @@ import {
   extractSearchKeywords,
   searchOpenverseReferences
 } from './referenceSearch.js'
+import {
+  OCR_MODELS,
+  isOcrModelFile,
+  pickLlamaServerAsset,
+  recommendOcrModel,
+  sanitizeOcrFileName,
+  type OcrModelId
+} from './ocr.js'
 
 const execFileAsync = promisify(execFile)
 const root = resolve(process.cwd(), 'data')
@@ -43,18 +53,26 @@ const jobsFile = join(root, 'downloads.json')
 const setupFile = join(root, 'local-ai.json')
 const libraryFile = join(root, 'library.json')
 const upscalerInfoFile = join(root, 'upscaler.json')
+const ocrSetupFile = join(root, 'ocr.json')
+const ocrResultsRoot = join(root, 'ocr-results')
 const app = Fastify({ logger: true, bodyLimit: 40 * 1024 * 1024 })
 await app.register(cors, { origin: /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/ })
 await mkdir(outputsRoot, { recursive: true })
 await app.register(fastifyStatic, { root: outputsRoot, prefix: '/api/outputs/' })
 
-type DownloadJob = { id: string; name: string; url: string; fileName: string; kind?: 'engine' | 'model' | 'custom'; state: 'queued' | 'downloading' | 'paused' | 'complete' | 'failed'; received: number; total?: number; error?: string; sha256?: string; startedAt: string }
+type DownloadJob = { id: string; name: string; url: string; fileName: string; kind?: 'engine' | 'model' | 'ocr-runtime' | 'custom'; runtimeBackend?: 'cpu' | 'vulkan'; state: 'queued' | 'downloading' | 'paused' | 'complete' | 'failed'; received: number; total?: number; error?: string; sha256?: string; startedAt: string }
 type LocalAi = { backend?: string; engine?: 'missing' | 'downloading' | 'ready' | 'failed'; model?: 'missing' | 'downloading' | 'ready' | 'failed'; enginePath?: string; modelPath?: string; test?: { ok: boolean; message: string; at: string; durationMs?: number } }
+type OcrSetup = { runtimePath?: string; runtimeBackend?: 'cpu' | 'vulkan'; selectedModelId?: OcrModelId }
 type LibraryItem = { id: string; name: string; url: string; createdAt: string; source: 'generated' | 'imported' | 'edited' | 'enhanced' | 'print'; favorite: boolean }
 
 const jobs = new Map<string, DownloadJob>()
 const controllers = new Map<string, AbortController>()
 let generationProgress: GenerationProgress = createIdleProgress()
+let ocrProcess: ChildProcess | undefined
+let ocrServerPort: number | undefined
+let ocrServerModelId: OcrModelId | undefined
+let ocrServerError = ''
+let ocrInferenceActive = false
 const modelFileName = 'v1-5-pruned-emaonly-fp16.safetensors'
 const modelUrl = `https://huggingface.co/Comfy-Org/stable-diffusion-v1-5-archive/resolve/main/${modelFileName}`
 
@@ -81,6 +99,14 @@ async function readSetup(): Promise<LocalAi> {
 async function saveSetup(state: LocalAi) {
   await mkdir(root, { recursive: true })
   await writeFile(setupFile, JSON.stringify(state, null, 2))
+}
+async function readOcrSetup(): Promise<OcrSetup> {
+  try { return JSON.parse(await readFile(ocrSetupFile, 'utf8')) as OcrSetup }
+  catch { return {} }
+}
+async function saveOcrSetup(state: OcrSetup) {
+  await mkdir(root, { recursive: true })
+  await writeFile(ocrSetupFile, JSON.stringify(state, null, 2))
 }
 function safeFileName(name: string) { return name.replace(/[^a-zA-Z0-9._-]/g, '_') }
 async function readLibrary(): Promise<LibraryItem[]> {
@@ -175,6 +201,22 @@ async function finishModel(job: DownloadJob) {
   await saveSetup(setup)
 }
 
+async function finishOcrRuntime(job: DownloadJob) {
+  const backend = job.runtimeBackend ?? 'cpu'
+  const archive = join(modelsRoot, safeFileName(job.fileName))
+  const target = join(runtimeRoot, `llama.cpp-${backend}`)
+  await mkdir(target, { recursive: true })
+  await extractArchive(archive, target)
+  const serverName = isWindows() ? 'llama-server.exe' : 'llama-server'
+  const serverPath = await findFileRecursive(target, serverName.toLowerCase())
+  if (!serverPath) throw new Error(`اكتمل فك ضغط llama.cpp لكن لم يُعثر على ${serverName}.`)
+  await ensureExecutable(serverPath)
+  const setup = await readOcrSetup()
+  setup.runtimePath = serverPath
+  setup.runtimeBackend = backend
+  await saveOcrSetup(setup)
+}
+
 async function runDownload(job: DownloadJob) {
   const target = join(modelsRoot, safeFileName(job.fileName))
   const partial = `${target}.part`
@@ -205,12 +247,15 @@ async function runDownload(job: DownloadJob) {
     output.end()
     await new Promise<void>((ok, fail) => { output.on('finish', ok); output.on('error', fail) })
     if (job.sha256) {
-      const actual = createHash('sha256').update(await readFile(partial)).digest('hex')
+      const hash = createHash('sha256')
+      for await (const chunk of createReadStream(partial)) hash.update(chunk)
+      const actual = hash.digest('hex')
       if (actual.toLowerCase() !== job.sha256.toLowerCase()) throw new Error('فشل التحقق من سلامة الملف؛ لم يطابق SHA-256.')
     }
     await rename(partial, target)
     if (job.kind === 'engine') await finishEngine(job)
     if (job.kind === 'model') await finishModel(job)
+    if (job.kind === 'ocr-runtime') await finishOcrRuntime(job)
     job.state = 'complete'
   } catch (error) {
     job.state = controller.signal.aborted ? 'paused' : 'failed'
@@ -228,7 +273,290 @@ async function runDownload(job: DownloadJob) {
 
 app.get('/api/hardware', async () => {
   const gpus = await detectGpus(root)
-  return { platform: process.platform, gpus, recommendation: recommendation(gpus) }
+  return {
+    platform: process.platform,
+    gpus,
+    ramMB: Math.round(totalmem() / 1024 / 1024),
+    cpuCores: cpus().length,
+    cpuModel: cpus()[0]?.model,
+    recommendation: recommendation(gpus)
+  }
+})
+
+async function getOcrStatus() {
+  const gpus = await detectGpus(root)
+  const gpu = gpus.find(item => item.vendor !== 'unknown') ?? gpus[0]
+  const hardware = {
+    ramMB: Math.round(totalmem() / 1024 / 1024),
+    cpuCores: cpus().length,
+    cpuModel: cpus()[0]?.model,
+    gpu,
+    gpuMemoryMB: Math.max(0, ...gpus.map(item => item.memoryMB ?? 0))
+  }
+  const recommendation = recommendOcrModel(hardware)
+  const setup = await readOcrSetup()
+  const runtimeInstalled = !!setup.runtimePath && await stat(setup.runtimePath).then(info => info.isFile()).catch(() => false)
+  const models = await Promise.all(OCR_MODELS.map(async model => {
+    const [modelFile, projectorFile] = await Promise.all([
+      stat(join(modelsRoot, model.fileName)).catch(() => undefined),
+      stat(join(modelsRoot, model.projectorFileName)).catch(() => undefined)
+    ])
+    return {
+      id: model.id,
+      name: model.name,
+      sizeLabel: model.sizeLabel,
+      summary: model.summary,
+      installed: modelFile?.size === model.fileSize && projectorFile?.size === model.projectorSize,
+      recommended: model.id === recommendation.modelId
+    }
+  }))
+  return {
+    hardware,
+    recommendation,
+    runtimeInstalled,
+    runtimeBackend: setup.runtimeBackend,
+    selectedModelId: setup.selectedModelId ?? 'nuqta-4b',
+    activeModelId: ocrServerModelId,
+    models
+  }
+}
+
+async function latestLlamaServerAsset(useGpu: boolean) {
+  const response = await fetch('https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10', {
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'AI-Sign-Ad-Studio' }
+  })
+  if (!response.ok) throw new Error('تعذر قراءة إصدارات llama.cpp الرسمية.')
+  const releases = await response.json() as { tag_name: string; assets: ReleaseAsset[] }[]
+  for (const release of releases) {
+    const asset = pickLlamaServerAsset(release.assets, process.platform, useGpu)
+    if (asset) {
+      const sha256 = asset.digest?.match(/^sha256:([a-f0-9]{64})$/i)?.[1]
+      if (!sha256) throw new Error('الإصدار الرسمي لمحرك OCR لا يوفر بصمة SHA-256 للتحقق من التنزيل.')
+      return { asset, version: release.tag_name, sha256 }
+    }
+  }
+  const label = useGpu ? 'Vulkan' : 'CPU'
+  throw new Error(`لا تتوفر حزمة llama.cpp الرسمية (${label}) لهذا النظام والمعمارية.`)
+}
+
+async function findFreePort() {
+  return new Promise<number>((resolvePort, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      if (!address || typeof address === 'string') {
+        server.close()
+        reject(new Error('تعذر حجز منفذ لخادم OCR المحلي.'))
+        return
+      }
+      server.close(error => error ? reject(error) : resolvePort(address.port))
+    })
+  })
+}
+
+async function stopOcrServer() {
+  const child = ocrProcess
+  ocrProcess = undefined
+  ocrServerPort = undefined
+  ocrServerModelId = undefined
+  ocrServerError = ''
+  if (!child || child.exitCode !== null) return
+  child.kill()
+  await Promise.race([
+    new Promise<void>(resolveExit => child.once('exit', () => resolveExit())),
+    new Promise<void>(resolveTimeout => setTimeout(resolveTimeout, 3000))
+  ])
+  if (child.exitCode === null) child.kill('SIGKILL')
+}
+
+async function startOcrServer(modelId: OcrModelId) {
+  const setup = await readOcrSetup()
+  const model = OCR_MODELS.find(item => item.id === modelId)!
+  const modelPath = join(modelsRoot, model.fileName)
+  const projectorPath = join(modelsRoot, model.projectorFileName)
+  if (!setup.runtimePath || !await stat(setup.runtimePath).then(info => info.isFile()).catch(() => false)) {
+    throw new Error('ثبّت محرك OCR المحلي أولاً من إعدادات النماذج.')
+  }
+  const modelInstalled = await stat(modelPath).then(info => info.size === model.fileSize).catch(() => false)
+  const projectorInstalled = await stat(projectorPath).then(info => info.size === model.projectorSize).catch(() => false)
+  if (!modelInstalled || !projectorInstalled) throw new Error(`نزّل ${model.name} أولاً من إعدادات النماذج.`)
+  if (ocrProcess && ocrServerModelId === modelId && ocrProcess.exitCode === null && ocrServerPort) {
+    return { port: ocrServerPort }
+  }
+  await stopOcrServer()
+  const port = await findFreePort()
+  const runtimeDir = resolve(setup.runtimePath, '..')
+  const env = isWindows()
+    ? process.env
+    : { ...process.env, LD_LIBRARY_PATH: [runtimeDir, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') }
+  const args = [
+    '--model', modelPath,
+    '--mmproj', projectorPath,
+    '--ctx-size', '16384',
+    '--jinja',
+    '--host', '127.0.0.1',
+    '--port', String(port)
+  ]
+  if (setup.runtimeBackend === 'vulkan') args.push('--n-gpu-layers', '99')
+  const child = spawn(setup.runtimePath, args, {
+    cwd: runtimeDir,
+    env,
+    stdio: ['ignore', 'ignore', 'pipe'],
+    ...(isWindows() ? { windowsHide: true } : {})
+  })
+  ocrProcess = child
+  ocrServerPort = port
+  ocrServerModelId = modelId
+  child.stderr?.on('data', chunk => {
+    ocrServerError = `${ocrServerError}${String(chunk)}`.slice(-4000)
+  })
+  child.once('error', error => { ocrServerError = error.message })
+
+  const baseUrl = `http://127.0.0.1:${port}`
+  for (let attempt = 0; attempt < 180; attempt++) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      const detail = ocrServerError.trim().slice(-800)
+      await stopOcrServer()
+      throw new Error(`تعذر تشغيل محرك OCR المحلي.${detail ? ` ${detail}` : ''}`)
+    }
+    try {
+      const health = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1000) })
+      if (health.ok) return { port }
+    } catch { /* The local model is still loading. */ }
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 500))
+  }
+  const detail = ocrServerError.trim().slice(-800)
+  await stopOcrServer()
+  throw new Error(`انتهت مهلة تشغيل نموذج OCR المحلي.${detail ? ` ${detail}` : ''}`)
+}
+
+app.get('/api/ocr/status', getOcrStatus)
+
+app.post<{ Body?: { modelId?: string } }>('/api/ocr/install', async (request, reply) => {
+  if (!['win32', 'linux'].includes(process.platform) || process.arch !== 'x64') {
+    return reply.code(422).send({ message: 'محرك OCR المحلي الرسمي متاح حالياً على Windows وLinux بمعمارية x64.' })
+  }
+  const chosenId = request.body?.modelId ?? 'nuqta-4b'
+  const model = OCR_MODELS.find(item => item.id === chosenId)
+  if (!model) return reply.code(400).send({ message: 'اختر Nuqta 4B أو Nuqta 0.8B.' })
+
+  const gpus = await detectGpus(root)
+  const neededVramMB = model.id === 'nuqta-4b' ? 8_000 : 2_000
+  const useGpu = gpus.some(item => item.vendor !== 'unknown' && (item.memoryMB ?? 0) >= neededVramMB)
+  const backend = useGpu ? 'vulkan' : 'cpu'
+  const setup = await readOcrSetup()
+  const runtimeInstalled = setup.runtimeBackend === backend
+    && !!setup.runtimePath
+    && await stat(setup.runtimePath).then(info => info.isFile()).catch(() => false)
+  const resources: { name: string; url: string; fileName: string; sha256?: string; kind?: DownloadJob['kind']; runtimeBackend?: 'cpu' | 'vulkan' }[] = []
+  if (!runtimeInstalled) {
+    const release = await latestLlamaServerAsset(useGpu)
+    resources.push({
+      name: `محرك OCR محلي llama.cpp (${backend === 'vulkan' ? 'GPU Vulkan' : 'CPU'}) · ${release.version}`,
+      url: release.asset.browser_download_url,
+      fileName: release.asset.name,
+      sha256: release.sha256,
+      kind: 'ocr-runtime',
+      runtimeBackend: backend
+    })
+  }
+  const files = [
+    { name: `${model.name} · النموذج Q4`, url: model.modelUrl, fileName: model.fileName, sha256: model.sha256 },
+    { name: `${model.name} · ملف الصور`, url: model.projectorUrl, fileName: model.projectorFileName, sha256: model.projectorSha256 }
+  ]
+  for (const file of files) {
+    const exists = await stat(join(modelsRoot, file.fileName)).then(info => info.size === (file.fileName === model.fileName ? model.fileSize : model.projectorSize)).catch(() => false)
+    if (!exists) resources.push({ ...file, kind: 'custom' })
+  }
+  const activeJobs = [...jobs.values()].filter(job => ['queued', 'downloading', 'paused'].includes(job.state))
+  const newJobs: DownloadJob[] = []
+  for (const resource of resources) {
+    const activeJob = activeJobs.find(job => job.url === resource.url || job.fileName === resource.fileName)
+    if (activeJob) continue
+    const job: DownloadJob = {
+      id: crypto.randomUUID(),
+      name: resource.name,
+      url: resource.url,
+      fileName: safeFileName(resource.fileName),
+      sha256: resource.sha256,
+      kind: resource.kind,
+      runtimeBackend: resource.runtimeBackend,
+      state: 'queued',
+      received: 0,
+      startedAt: new Date().toISOString()
+    }
+    jobs.set(job.id, job)
+    newJobs.push(job)
+  }
+  await saveOcrSetup({ ...setup, selectedModelId: model.id })
+  await storeJobs(true)
+  for (const job of newJobs) void runDownload(job)
+  const installing = activeJobs.filter(job => resources.some(resource => resource.url === job.url || resource.fileName === job.fileName))
+  return {
+    jobs: [...installing, ...newJobs],
+    selectedModel: model.id,
+    message: newJobs.length || installing.length
+      ? `بدأ تجهيز ${model.name} والمحرك المحلي؛ يمكن متابعة التنزيلات في هذه النافذة.`
+      : `${model.name} والمحرك المحلي جاهزان.`
+  }
+})
+
+app.post<{ Body: { imageData?: string; modelId?: string } }>('/api/ocr/read', async (request, reply) => {
+  const imageData = request.body?.imageData
+  const modelId = request.body?.modelId ?? 'nuqta-4b'
+  if (!imageData || typeof imageData !== 'string') return reply.code(400).send({ message: 'اختر صورة صالحة للتعرّف عليها.' })
+  if (imageData.length > 32 * 1024 * 1024) return reply.code(413).send({ message: 'الصورة كبيرة جداً للمعالجة. قلّل دقتها وحاول مرة أخرى.' })
+  if (!OCR_MODELS.some(model => model.id === modelId)) return reply.code(400).send({ message: 'اختر نموذج OCR صالحاً.' })
+  if (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\r\n]+$/i.test(imageData)) {
+    return reply.code(400).send({ message: 'صيغة الصورة غير مدعومة؛ استخدم PNG أو JPEG أو WebP.' })
+  }
+  if (ocrInferenceActive) return reply.code(409).send({ message: 'توجد صفحة أخرى قيد المعالجة؛ انتظر حتى تنتهي ثم أعد المحاولة.' })
+  ocrInferenceActive = true
+  try {
+    const { port } = await startOcrServer(modelId as OcrModelId)
+    const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(600_000),
+      body: JSON.stringify({
+        model: modelId,
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Transcribe the text in this image exactly as written. Include only the diacritics (tashkeel) that are visible. Return only the transcription.' },
+            { type: 'image_url', image_url: { url: imageData } }
+          ]
+        }],
+        temperature: 0,
+        top_p: 1,
+        max_tokens: 8192
+      })
+    })
+    const result = await response.json().catch(() => undefined) as {
+      choices?: { message?: { content?: string | { text?: string }[] } }[]
+      error?: { message?: string }
+    } | undefined
+    if (!response.ok) throw new Error(result?.error?.message || `أعاد محرك OCR المحلي HTTP ${response.status}.`)
+    const content = result?.choices?.[0]?.message?.content
+    const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map(part => part.text ?? '').join('') : ''
+    if (!text.trim()) throw new Error('لم يُرجع النموذج نصاً. جرّب صورة أوضح أو نموذجاً آخر.')
+    return { text: text.trim(), modelId }
+  } catch (error) {
+    return reply.code(502).send({ message: error instanceof Error ? error.message : 'تعذر استخراج النص محلياً.' })
+  } finally {
+    ocrInferenceActive = false
+  }
+})
+
+app.post<{ Body: { text?: string; name?: string } }>('/api/ocr/save', async (request, reply) => {
+  const { text, name = 'nuqta-ocr' } = request.body ?? {}
+  if (typeof text !== 'string' || !text.trim()) return reply.code(400).send({ message: 'لا يوجد نص لحفظه.' })
+  if (text.length > 500_000) return reply.code(413).send({ message: 'النص أطول من الحد المسموح لحفظه.' })
+  await mkdir(ocrResultsRoot, { recursive: true })
+  const fileName = `${sanitizeOcrFileName(name)}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.txt`
+  await writeFile(join(ocrResultsRoot, fileName), text, { encoding: 'utf8', flag: 'wx' })
+  return { saved: true, fileName, location: `data/ocr-results/${fileName}` }
 })
 
 app.post<{ Body: { prompt: string } }>('/api/translate', async (request, reply) => {
@@ -426,7 +754,7 @@ async function listLocalModels(): Promise<LocalModelInfo[]> {
     const entries = await readdir(modelsRoot, { withFileTypes: true })
     const out: LocalModelInfo[] = []
     for (const entry of entries) {
-      if (!entry.isFile() || !/\.(safetensors|ckpt|gguf)$/i.test(entry.name)) continue
+      if (!entry.isFile() || isOcrModelFile(entry.name) || !/\.(safetensors|ckpt|gguf)$/i.test(entry.name)) continue
       const info = await stat(join(modelsRoot, entry.name)).catch(() => undefined)
       if (!info || info.size < 100 * 1024 * 1024) continue
       out.push(describeLocalModel(entry.name, info.size))
@@ -969,4 +1297,23 @@ if (await stat(modelPath).then(() => true).catch(() => false)) {
   recovered.model = 'ready'
 }
 if (enginePath || recovered.enginePath || recovered.modelPath) await saveSetup(recovered)
+const recoveredOcr = await readOcrSetup()
+if (recoveredOcr.runtimeBackend) {
+  const serverName = isWindows() ? 'llama-server.exe' : 'llama-server'
+  const recoveredPath = await findFileRecursive(join(runtimeRoot, `llama.cpp-${recoveredOcr.runtimeBackend}`), serverName.toLowerCase())
+  if (recoveredPath) {
+    await ensureExecutable(recoveredPath)
+    recoveredOcr.runtimePath = recoveredPath
+    await saveOcrSetup(recoveredOcr)
+  }
+}
+app.addHook('onClose', stopOcrServer)
+const closeServer = () => {
+  void app.close().catch(error => {
+    app.log.error(error, 'تعذر إغلاق الخادم المحلي بأمان.')
+    process.exitCode = 1
+  })
+}
+process.once('SIGINT', closeServer)
+process.once('SIGTERM', closeServer)
 await app.listen({ host: '127.0.0.1', port: 4391 })

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Editor, Enhance, PrintLayout, Library } from './StudioTools'
 import { ToolsDirectory, ImageDirectory } from './ResourceDirectories'
+import { NuqtaOcr } from './NuqtaOcr'
 
 type RecommendedProfile = { tier: string; modelId: string; modelName: string; upscalerId: string; upscalerName: string; reason: string }
 type Hardware = { platform?: string; gpus: { name: string; memoryMB?: number; vendor: string; driver?: string }[]; recommendation: { backend: string; safeSize: number; maxSize?: number; supportsLocal: boolean; note: string; profile?: RecommendedProfile; gpu?: { name: string; memoryMB?: number; vendor: string; driver?: string } } }
@@ -35,10 +36,13 @@ function loadSpeedHistory(): SpeedRecord[] {
 type CatalogItem = { id: string; name: string; fileName: string; sizeLabel: string; family: 'sd15' | 'sdxl'; summary: string; installed: boolean; recommendedForGpu: boolean; supportedOnGpu: boolean }
 type Download = { id: string; name: string; state: 'queued' | 'downloading' | 'paused' | 'failed' | 'complete'; received: number; total?: number; error?: string }
 type LocalStatus = { setup: { backend?: string; engine?: string; model?: string; test?: { ok: boolean; message: string } }; recommendation: { backend: string; safeSize: number; supportsLocal: boolean; profile?: RecommendedProfile; gpu?: { name: string; memoryMB?: number; vendor: string } }; catalog?: CatalogItem[]; upscalerInstalled?: boolean; jobs: Download[] }
+type OcrModelId = 'nuqta-4b' | 'nuqta-0.8b'
+type OcrStatus = { hardware: { ramMB: number; cpuCores: number; cpuModel?: string; gpu?: { name: string; memoryMB?: number } }; recommendation: { modelId: OcrModelId; reason: string }; runtimeInstalled: boolean; models: { id: OcrModelId; name: string; sizeLabel: string; summary: string; installed: boolean; recommended: boolean }[] }
 type ArtItem = { id: string; name: string; url: string; createdAt: string; source: string; favorite: boolean }
-type Section = 'generate' | 'enhance' | 'layout' | 'editor' | 'library' | 'tools' | 'sources'
+type Section = 'generate' | 'ocr' | 'enhance' | 'layout' | 'editor' | 'library' | 'tools' | 'sources'
 const sections: { id: Section; icon: string; title: string; sub: string }[] = [
   { id: 'generate', icon: '✦', title: 'إنشاء صورة', sub: 'توليد محلي مع وصف ذكي' },
+  { id: 'ocr', icon: 'ع', title: 'نقطة OCR', sub: 'استخراج النص من الصور والوثائق' },
   { id: 'enhance', icon: '◈', title: 'تحسين صورة', sub: 'ألوان ووضوح وتكبير' },
   { id: 'layout', icon: '▤', title: 'تجهيز للطباعة', sub: 'مقاس فعلي ودقة مناسبة' },
   { id: 'editor', icon: '◫', title: 'المحرر', sub: 'أضف نصاً واحفظ نسخة' },
@@ -85,9 +89,10 @@ export default function App() {
 
   return <main>
     <aside><div className="brand"><span>✦</span><div>AI Sign<br /><small>AD STUDIO</small></div></div><nav>{sections.map(s => <button className={section === s.id ? 'selected' : ''} onClick={() => setSection(s.id)} key={s.id}><b>{s.icon}</b><span>{s.title}<small>{s.sub}</small></span></button>)}</nav><div className="local"><i /> يعمل محلياً على جهازك</div></aside>
-      <div className="content"><header><div><p>مساحة العمل {artwork && <span className="active-file">• {artName}</span>}</p><h1>{current.title}</h1></div><div className="header-actions"><input ref={fileRef} hidden type="file" accept="image/png,image/jpeg,image/webp" onChange={e => upload(e.target.files?.[0])} /><button className="outline" onClick={() => fileRef.current?.click()}>＋ استيراد صورة</button><button className="outline" disabled={!artwork} onClick={() => download()}>تنزيل الصورة</button><label className="send-control">إرسال إلى <select value={section} onChange={e => setSection(e.target.value as Section)}><option value="generate">إنشاء صورة</option><option value="enhance">تحسين صورة</option><option value="layout">تجهيز للطباعة</option><option value="editor">المحرر</option><option value="library">مكتبتي</option><option value="tools">أدوات المصمم</option><option value="sources">مصادر الصور</option></select></label><button className="help" title="تعرّف على حدود النموذج وسير العمل">؟</button></div></header>
+      <div className="content"><header><div><p>مساحة العمل {artwork && <span className="active-file">• {artName}</span>}</p><h1>{current.title}</h1></div><div className="header-actions"><input ref={fileRef} hidden type="file" accept="image/png,image/jpeg,image/webp" onChange={e => upload(e.target.files?.[0])} /><button className="outline" onClick={() => fileRef.current?.click()}>＋ استيراد صورة</button><button className="outline" disabled={!artwork} onClick={() => download()}>تنزيل الصورة</button><label className="send-control">إرسال إلى <select value={section} onChange={e => setSection(e.target.value as Section)}><option value="generate">إنشاء صورة</option><option value="ocr">نقطة OCR</option><option value="enhance">تحسين صورة</option><option value="layout">تجهيز للطباعة</option><option value="editor">المحرر</option><option value="library">مكتبتي</option><option value="tools">أدوات المصمم</option><option value="sources">مصادر الصور</option></select></label><button className="help" title="تعرّف على حدود النموذج وسير العمل">؟</button></div></header>
       {toast && <div className="toast" role="status"><span>{toast}</span><button onClick={() => setToast('')} aria-label="إغلاق">×</button></div>}
       {section === 'generate' && <Generate hardware={hardware} activeArtwork={artwork} activeArtName={artName} onOpenModels={() => setModelsOpen(true)} onSendTo={target => setSection(target)} onDownload={download} onCreated={(url, name) => { setArtwork(url); setArtName(name); setToast('اكتمل التوليد وحُفظت النتيجة تلقائياً في مكتبتك.') }} />}
+      {section === 'ocr' && <NuqtaOcr onOpenModels={() => setModelsOpen(true)} />}
       {section === 'enhance' && <Enhance url={artwork} name={artName} onSave={saveDataUrl} onChooseLibrary={() => setSection('library')} onDownload={download} onNavigate={target => setSection(target)} onToast={setToast} onUpscaled={(url, name) => { setArtwork(url); setArtName(name); setToast('حُفظت نسخة مكبّرة بالذكاء الاصطناعي وأصبحت الصورة النشطة.') }} />}
       {section === 'editor' && <Editor url={artwork} name={artName} onSave={saveDataUrl} onChooseLibrary={() => setSection('library')} onToast={setToast} />}
       {section === 'layout' && <PrintLayout url={artwork} name={artName} onSave={saveDataUrl} onChooseLibrary={() => setSection('library')} onToast={setToast} />}
@@ -353,10 +358,11 @@ function Generate({ hardware, activeArtwork, activeArtName, onOpenModels, onSend
 function HardwareCard({ data, openModels }: { data: Hardware | null; openModels: () => void }) { if (!data) return <div className="card hardware loading">جارٍ فحص البطاقة…</div>; const gpu = data.recommendation; const isLinux = data.platform === 'linux'; return <div className="card hardware"><div className="status"><i /> الجهاز متصل</div><h2>{gpu.gpu?.name ?? 'لم تُكتشف بطاقة رسومية'}</h2><p>{gpu.gpu?.memoryMB ? `${(gpu.gpu.memoryMB / 1024).toFixed(0)} GB VRAM مخصصة` : 'تحقق من تعريف البطاقة'}</p><hr/><dl><div><dt>المحرك</dt><dd>{gpu.backend}</dd></div><div><dt>مقاس البدء</dt><dd>{gpu.safeSize} × {gpu.safeSize}</dd></div></dl><p className="tip">{gpu.note}</p><details className="requirements"><summary>المتطلبات وحل مشاكل التشغيل</summary>{isLinux ? <p>يعمل هذا الإصدار على Ubuntu/Linux 64-bit مع تعريف Vulkan (مثل Mesa RADV لبطاقات AMD أو تعريف Intel) أو CUDA لبطاقات NVIDIA. يكتشف البرنامج الذاكرة الفعلية عبر sysfs وvulkaninfo/nvidia-smi دون الحاجة لتثبيت Python أو PyTorch.</p> : <p>يلزم Windows 64-bit وتعريف حديث لبطاقتك يدعم Vulkan لبطاقات AMD/Intel أو CUDA لبطاقات NVIDIA. المحرك ومكتباته مضمّنة؛ لا يلزم تثبيت Python أو PyTorch أو CUDA يدويًا.</p>}<p>أغلق الألعاب وبرامج الرسوم قبل التوليد. النموذج SD 1.5 يفهم الأوصاف الإنجليزية عادةً أفضل من العربية، وقد لا يرسم الكلمات والشعارات بدقة؛ أضف النص في قسم المحرر بعد التوليد.</p></details><button className="outline wide" onClick={openModels}>فحص وإدارة النماذج</button></div> }
 
 function ModelManager({ close }: { close: () => void }) {
-  const [jobs, setJobs] = useState<Download[]>([]); const [local, setLocal] = useState<LocalStatus | null>(null); const [selectedId, setSelectedId] = useState(''); const [upscalerBusy, setUpscalerBusy] = useState(false); const [message, setMessage] = useState('')
-  const refresh = () => Promise.all([fetch('/api/models/status').then(r => r.json()), fetch('/api/local-ai/status').then(r => r.json())]).then(([all, status]: [{ jobs: Download[] }, LocalStatus]) => {
+  const [jobs, setJobs] = useState<Download[]>([]); const [local, setLocal] = useState<LocalStatus | null>(null); const [ocr, setOcr] = useState<OcrStatus | null>(null); const [selectedId, setSelectedId] = useState(''); const [upscalerBusy, setUpscalerBusy] = useState(false); const [ocrBusy, setOcrBusy] = useState<OcrModelId | null>(null); const [message, setMessage] = useState('')
+  const refresh = () => Promise.all([fetch('/api/models/status').then(r => r.json()), fetch('/api/local-ai/status').then(r => r.json()), fetch('/api/ocr/status').then(r => r.json())]).then(([all, status, ocrStatus]: [{ jobs: Download[] }, LocalStatus, OcrStatus]) => {
     setJobs(all.jobs)
     setLocal(status)
+    setOcr(ocrStatus)
     setSelectedId(prev => prev || status.recommendation.profile?.modelId || status.catalog?.[0]?.id || 'dreamshaper-8')
   }).catch(() => setMessage('الخادم المحلي غير متصل.'))
   useEffect(() => { refresh(); const timer = window.setInterval(refresh, 1500); return () => window.clearInterval(timer) }, [])
@@ -378,6 +384,17 @@ function ModelManager({ close }: { close: () => void }) {
     } catch { setMessage('تعذر الاتصال بالخادم المحلي.') } finally { setUpscalerBusy(false) }
   }
   const test = async () => { setMessage('جارٍ اختبار المحرك…'); const r = await fetch('/api/local-ai/test', { method: 'POST' }); const x = await r.json(); setMessage(x.setup?.test?.message || x.message || 'انتهى الاختبار.'); refresh() }
+  const installOcr = async (modelId: OcrModelId) => {
+    setOcrBusy(modelId)
+    try {
+      const response = await fetch('/api/ocr/install', { method: 'POST', headers, body: JSON.stringify({ modelId }) })
+      const result = await response.json() as { message?: string }
+      setMessage(result.message || (response.ok ? 'بدأ إعداد نموذج OCR المحلي.' : 'تعذر إعداد نموذج OCR.'))
+      await refresh()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'تعذر الاتصال بالخادم المحلي.')
+    } finally { setOcrBusy(null) }
+  }
   const engineReady = local?.setup.engine === 'ready'
   const modelReady = local?.setup.model === 'ready'
   const ready = engineReady && modelReady
@@ -410,6 +427,19 @@ function ModelManager({ close }: { close: () => void }) {
         </div>
       </label>)}
     </div>}
+    <div className="catalog-list ocr-model-settings">
+      <div className="ocr-settings-heading"><b>نماذج نقطة OCR المحلية</b><small>استخراج النص العربي من الصور وملفات PDF · دون API سحابي</small></div>
+      <div className="ocr-settings-device">
+        <b>{ocr ? `اقتراح الجهاز: ${ocr.recommendation.modelId === 'nuqta-4b' ? 'Nuqta 4B' : 'Nuqta 0.8B'}` : 'جارٍ فحص المعالج والذاكرة والبطاقة…'}</b>
+        {ocr && <small>{ocr.recommendation.reason} · RAM {(ocr.hardware.ramMB / 1024).toFixed(1)} GB · {ocr.hardware.cpuCores} أنوية{ocr.hardware.gpu ? ` · ${ocr.hardware.gpu.name}${ocr.hardware.gpu.memoryMB ? ` · VRAM ${(ocr.hardware.gpu.memoryMB / 1024).toFixed(1)} GB` : ''}` : ''}</small>}
+        <span className={ocr?.runtimeInstalled ? 'pill ok' : 'pill'}>محرك llama.cpp: {ocr?.runtimeInstalled ? 'جاهز' : 'يُنزّل مع أول نموذج'}</span>
+      </div>
+      {ocr?.models.map(model => <div className="ocr-model-option" key={model.id}>
+        <div><b>{model.name}</b><span>{model.sizeLabel} · {model.summary}</span></div>
+        <div className="ocr-model-actions">{model.recommended && <span className="rec-badge">اقتراح الجهاز</span>}{model.installed && ocr.runtimeInstalled && <span className="ok-badge">مثبّت ✓</span>}<button className={model.id === 'nuqta-4b' ? 'primary' : 'outline'} disabled={ocrBusy !== null} onClick={() => void installOcr(model.id)}>{ocrBusy === model.id ? 'جارٍ الإعداد…' : model.installed && ocr.runtimeInstalled ? 'جاهز' : `تنزيل ${model.name}`}</button></div>
+      </div>)}
+      {!ocr && <small>تعذّر قراءة حالة OCR. أعد فتح إدارة النماذج بعد تشغيل الخادم المحلي.</small>}
+    </div>
     <div className="safe">عند التشغيل الأول يُنصح بـ <b>DreamShaper 8 + 4x-UltraSharp</b> لكروت 8 GB (مثل RX 580) و<b>DreamShaper XL Lightning + 4x-UltraSharp</b> لكروت NVIDIA 12 GB+. يمكنك استئناف أي تنزيل من هذه الشاشة.</div>
     {message && <p className="notice">{message}</p>}
     <div className="jobs">{jobs.length ? jobs.map(job => <div className="job" key={job.id}><b>{job.name}</b><span>{job.state === 'downloading' && job.total ? `${Math.round(job.received / job.total * 100)}%` : job.state}</span><div className="progress"><i style={{ width: job.total ? `${Math.min(100, job.received / job.total * 100)}%` : '15%' }} /></div>{job.error && <small>{job.error}</small>}{job.state === 'downloading' ? <button onClick={() => action(job.id, 'pause')}>إيقاف مؤقت</button> : job.state !== 'complete' && <button onClick={() => action(job.id, 'resume')}>استئناف</button>}</div>) : <div className="empty">لا توجد تنزيلات جارية حالياً.</div>}</div>

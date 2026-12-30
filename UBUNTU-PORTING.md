@@ -22,6 +22,7 @@ The application should remain approachable for print-shop users, disclose paid/f
 3. Local library, importing, non-destructive derived copies, image text editing, color adjustments, and print-size/DPI export controls.
 4. Optional local Real-ESRGAN NCNN Vulkan upscaling (2×/4×; current Windows bundle is version v0.2.5.0) with a 24-megapixel result cap.
 5. Arabic/RTL navigation and independent tool/image-source directories with license notes.
+6. Local Arabic OCR with Nuqta-Arabic-OCR 4B and 0.8B GGUF models through the official llama.cpp CPU or Vulkan runtime. Model inference and PDF page rendering must remain local; verify downloaded model/runtime SHA-256 checksums.
 
 Keep endpoint behavior stable where practical, especially `/api/generation/check`, `/api/generation/local`, `/api/upscaler/status`, `/api/upscaler/install`, and `/api/upscale`.
 
@@ -31,11 +32,11 @@ The server now has platform helpers in `server/platform.ts` for GPU discovery, b
 
 Before advertising Linux support:
 
-1. Verify the official Linux release assets and their archive layout for `stable-diffusion.cpp` and Real-ESRGAN NCNN Vulkan; check published checksums where available.
+1. Verify the official Linux release assets and their archive layout for `stable-diffusion.cpp`, Real-ESRGAN NCNN Vulkan, and llama.cpp; check published checksums where available.
 2. Document and test Vulkan loader/driver prerequisites for the target AMD/NVIDIA/Intel hardware. Do not claim compatibility solely because the binary starts.
 3. Keep model downloads and user files inside ignored `data/`; preserve resumable downloads, validation, timeouts, and actionable status messages.
 4. Preserve the REST contracts and Arabic messages, and return platform-specific guidance when a required asset or dependency is unavailable.
-5. Run server/frontend builds and tests on Ubuntu, then do a real GPU generation and upscale smoke test on a known Linux driver stack.
+5. Run server/frontend builds and tests on Ubuntu, then do real GPU generation, upscale, and Nuqta OCR smoke tests on a known Linux driver stack.
 
 ## Printing and licensing cautions
 

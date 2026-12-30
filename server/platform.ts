@@ -18,6 +18,7 @@ export type ReleaseAsset = {
   name: string
   size?: number
   browser_download_url: string
+  digest?: string
 }
 
 export type SysfsCard = {
