@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clampAlpha, guidedFilter, sigmoid } from './backgroundProcessor.js'
+import { clampAlpha, guidedFilter, sigmoid, upsampleMask } from './backgroundProcessor.js'
 
 describe('background matte post-processing', () => {
   it('computes a stable sigmoid for model logits', () => {
@@ -37,5 +37,19 @@ describe('background matte post-processing', () => {
       expect(value).toBeGreaterThanOrEqual(0)
       expect(value).toBeLessThanOrEqual(1)
     }
+  })
+
+  it('upsamples the matte to a single alpha channel at the original dimensions', async () => {
+    const size = 1024
+    const matte = new Float32Array(size * size)
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) matte[y * size + x] = x < size / 2 ? 0 : 1
+    }
+    const alpha = await upsampleMask(matte, 800, 600)
+    expect(alpha.length).toBe(800 * 600)
+    expect(alpha[300 * 800 + 100]).toBeLessThan(10)
+    expect(alpha[300 * 800 + 700]).toBeGreaterThan(245)
+    const sameSize = await upsampleMask(matte, size, size)
+    expect(sameSize.length).toBe(size * size)
   })
 })

@@ -146,12 +146,14 @@ function guideFromRgb(rgb: Buffer) {
   return guide
 }
 
-function upsampleMask(alpha: Float32Array, width: number, height: number) {
+export function upsampleMask(alpha: Float32Array, width: number, height: number) {
   const mask = new Uint8Array(MODEL_SIZE * MODEL_SIZE)
   for (let i = 0; i < mask.length; i++) mask[i] = Math.round(clampAlpha(alpha[i]) * 255)
   if (width === MODEL_SIZE && height === MODEL_SIZE) return Promise.resolve(mask)
   return sharp(Buffer.from(mask), { raw: { width: MODEL_SIZE, height: MODEL_SIZE, channels: 1 } })
     .resize(width, height, { fit: 'fill', kernel: 'lanczos3' })
+    // sharp expands grey raw input to 3-channel sRGB by default; the alpha mask must stay single-channel.
+    .toColourspace('b-w')
     .raw()
     .toBuffer()
 }
