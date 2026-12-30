@@ -23,6 +23,7 @@ The application should remain approachable for print-shop users, disclose paid/f
 4. Optional local Real-ESRGAN NCNN Vulkan upscaling (2×/4×; current Windows bundle is version v0.2.5.0) with a 24-megapixel result cap.
 5. Arabic/RTL navigation and independent tool/image-source directories with license notes.
 6. Local Arabic OCR with Nuqta-Arabic-OCR 4B and 0.8B GGUF models through the official llama.cpp CPU or Vulkan runtime. Model inference and PDF page rendering must remain local; verify downloaded model/runtime SHA-256 checksums.
+7. Local background removal with BiRefNet and BiRefNet Lite ONNX models through `onnxruntime-node` (MIT), producing transparent PNGs at original resolution with optional guided-filter edge refinement and library preservation. Model downloads stay local and SHA-256 checked.
 
 Keep endpoint behavior stable where practical, especially `/api/generation/check`, `/api/generation/local`, `/api/upscaler/status`, `/api/upscaler/install`, and `/api/upscale`.
 
@@ -36,7 +37,7 @@ Before advertising Linux support:
 2. Document and test Vulkan loader/driver prerequisites for the target AMD/NVIDIA/Intel hardware. Do not claim compatibility solely because the binary starts.
 3. Keep model downloads and user files inside ignored `data/`; preserve resumable downloads, validation, timeouts, and actionable status messages.
 4. Preserve the REST contracts and Arabic messages, and return platform-specific guidance when a required asset or dependency is unavailable.
-5. Run server/frontend builds and tests on Ubuntu, then do real GPU generation, upscale, and Nuqta OCR smoke tests on a known Linux driver stack.
+5. Run server/frontend builds and tests on Ubuntu, then do real GPU generation, upscale, Nuqta OCR, and BiRefNet background-removal smoke tests on a known Linux driver stack.
 
 ## Printing and licensing cautions
 

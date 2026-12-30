@@ -43,6 +43,15 @@ import {
   sanitizeOcrFileName,
   type OcrModelId
 } from './ocr.js'
+import {
+  BACKGROUND_MODELS,
+  recommendBackgroundModel
+} from './background.js'
+import {
+  computeBackgroundMask,
+  writeTransparentPng,
+  type BackgroundMask
+} from './backgroundProcessor.js'
 
 const execFileAsync = promisify(execFile)
 const root = resolve(process.cwd(), 'data')
@@ -63,7 +72,7 @@ await app.register(fastifyStatic, { root: outputsRoot, prefix: '/api/outputs/' }
 type DownloadJob = { id: string; name: string; url: string; fileName: string; kind?: 'engine' | 'model' | 'ocr-runtime' | 'custom'; runtimeBackend?: 'cpu' | 'vulkan'; state: 'queued' | 'downloading' | 'paused' | 'complete' | 'failed'; received: number; total?: number; error?: string; sha256?: string; startedAt: string }
 type LocalAi = { backend?: string; engine?: 'missing' | 'downloading' | 'ready' | 'failed'; model?: 'missing' | 'downloading' | 'ready' | 'failed'; enginePath?: string; modelPath?: string; test?: { ok: boolean; message: string; at: string; durationMs?: number } }
 type OcrSetup = { runtimePath?: string; runtimeBackend?: 'cpu' | 'vulkan'; selectedModelId?: OcrModelId }
-type LibraryItem = { id: string; name: string; url: string; createdAt: string; source: 'generated' | 'imported' | 'edited' | 'enhanced' | 'print'; favorite: boolean }
+type LibraryItem = { id: string; name: string; url: string; createdAt: string; source: 'generated' | 'imported' | 'edited' | 'enhanced' | 'print' | 'background'; favorite: boolean }
 
 const jobs = new Map<string, DownloadJob>()
 const controllers = new Map<string, AbortController>()
@@ -73,6 +82,8 @@ let ocrServerPort: number | undefined
 let ocrServerModelId: OcrModelId | undefined
 let ocrServerError = ''
 let ocrInferenceActive = false
+let runningBackgroundRemoval = false
+const backgroundMaskCache = new Map<string, BackgroundMask>()
 const modelFileName = 'v1-5-pruned-emaonly-fp16.safetensors'
 const modelUrl = `https://huggingface.co/Comfy-Org/stable-diffusion-v1-5-archive/resolve/main/${modelFileName}`
 
@@ -559,6 +570,131 @@ app.post<{ Body: { text?: string; name?: string } }>('/api/ocr/save', async (req
   return { saved: true, fileName, location: `data/ocr-results/${fileName}` }
 })
 
+async function getBackgroundStatus() {
+  const gpus = await detectGpus(root)
+  const gpu = gpus.find(item => item.vendor !== 'unknown') ?? gpus[0]
+  const hardware = {
+    ramMB: Math.round(totalmem() / 1024 / 1024),
+    cpuCores: cpus().length,
+    cpuModel: cpus()[0]?.model,
+    gpu
+  }
+  const recommendation = recommendBackgroundModel(hardware)
+  const models = await Promise.all(BACKGROUND_MODELS.map(async model => {
+    const file = await stat(join(modelsRoot, model.fileName)).catch(() => undefined)
+    return {
+      id: model.id,
+      name: model.name,
+      sizeLabel: model.sizeLabel,
+      summary: model.summary,
+      license: model.license,
+      licenseUrl: model.licenseUrl,
+      sourceUrl: model.sourceUrl,
+      weightsUrl: model.weightsUrl,
+      installed: file?.size === model.size,
+      recommended: model.id === recommendation.modelId
+    }
+  }))
+  return { hardware, recommendation, models }
+}
+
+app.get('/api/background/status', getBackgroundStatus)
+
+app.post<{ Body?: { modelId?: string } }>('/api/background/install', async (request, reply) => {
+  if (!['win32', 'linux'].includes(process.platform) || process.arch !== 'x64') {
+    return reply.code(422).send({ message: 'محرك تفريغ الخلفية المحلي متاح حالياً على Windows وLinux بمعمارية x64.' })
+  }
+  const gpus = await detectGpus(root)
+  const gpu = gpus.find(item => item.vendor !== 'unknown') ?? gpus[0]
+  const recommendation = recommendBackgroundModel({
+    ramMB: Math.round(totalmem() / 1024 / 1024),
+    cpuCores: cpus().length,
+    gpu
+  })
+  const chosenId = request.body?.modelId ?? recommendation.modelId
+  const model = BACKGROUND_MODELS.find(item => item.id === chosenId)
+  if (!model) return reply.code(400).send({ message: 'اختر BiRefNet أو BiRefNet Lite.' })
+  const installed = await stat(join(modelsRoot, model.fileName)).then(info => info.size === model.size).catch(() => false)
+  if (installed) return { jobs: [], modelId: model.id, message: `${model.name} مثبّت وجاهز بالفعل.` }
+  const active = [...jobs.values()].filter(job => ['queued', 'downloading', 'paused'].includes(job.state))
+  const existing = active.find(job => job.url === model.url || job.fileName === model.fileName)
+  if (existing) return { jobs: [existing], modelId: model.id, message: `تنزيل ${model.name} جارٍ أو متوقف مؤقتاً؛ يمكنك متابعته أدناه.` }
+  const job: DownloadJob = {
+    id: crypto.randomUUID(),
+    name: `${model.name} · تفريغ الخلفية (${model.sizeLabel})`,
+    url: model.url,
+    fileName: safeFileName(model.fileName),
+    sha256: model.sha256,
+    kind: 'custom',
+    state: 'queued',
+    received: 0,
+    startedAt: new Date().toISOString()
+  }
+  jobs.set(job.id, job)
+  await storeJobs(true)
+  void runDownload(job)
+  return { jobs: [job], modelId: model.id, message: `بدأ تنزيل ${model.name} (${model.sizeLabel}) مع التحقق من SHA-256؛ ستتم المعالجة محلياً بعد اكتماله.` }
+})
+
+app.post<{ Body: { imageUrl?: string; modelId?: string; refineEdges?: boolean; name?: string } }>('/api/background/remove', async (request, reply) => {
+  if (runningBackgroundRemoval) return reply.code(409).send({ message: 'هناك صورة قيد تفريغ الخلفية حالياً؛ انتظر حتى تنتهي.' })
+  const { imageUrl, refineEdges = false, name = '' } = request.body ?? {}
+  if (!imageUrl?.startsWith('/api/outputs/')) return reply.code(400).send({ message: 'اختر صورة محفوظة محلياً في المكتبة أولاً.' })
+  const inputName = decodeURIComponent(imageUrl.slice('/api/outputs/'.length))
+  if (!validImageFile(inputName)) return reply.code(400).send({ message: 'صيغة الصورة غير مدعومة.' })
+  const input = join(outputsRoot, inputName)
+  const modelId = request.body?.modelId ?? recommendBackgroundModel({
+    ramMB: Math.round(totalmem() / 1024 / 1024),
+    cpuCores: cpus().length,
+    gpu: (await detectGpus(root)).find(item => item.vendor !== 'unknown')
+  }).modelId
+  const model = BACKGROUND_MODELS.find(item => item.id === modelId)
+  if (!model) return reply.code(400).send({ message: 'اختر نموذج تفريغ خلفية صالحاً.' })
+  const modelPath = join(modelsRoot, model.fileName)
+  const modelInstalled = await stat(modelPath).then(info => info.size === model.size).catch(() => false)
+  if (!modelInstalled) return reply.code(409).send({ message: `نزّل ${model.name} أولاً من «فحص وإدارة النماذج».` })
+  try {
+    const info = await stat(input)
+    if (!info.isFile() || info.size > 24 * 1024 * 1024) return reply.code(413).send({ message: 'حجم الصورة المصدر يتجاوز حد 24 MB.' })
+  } catch { return reply.code(404).send({ message: 'لم يتم العثور على الصورة في مكتبتك المحلية.' }) }
+  runningBackgroundRemoval = true
+  try {
+    const sourceInfo = await stat(input)
+    const cacheKey = `${input}:${sourceInfo.size}:${sourceInfo.mtimeMs}:${model.id}:${refineEdges ? 'refined' : 'standard'}`
+    let mask = backgroundMaskCache.get(cacheKey)
+    if (!mask) {
+      mask = await computeBackgroundMask(input, modelPath, refineEdges)
+      backgroundMaskCache.set(cacheKey, mask)
+      while (backgroundMaskCache.size > 4) {
+        const oldest = backgroundMaskCache.keys().next().value
+        if (oldest === undefined) break
+        backgroundMaskCache.delete(oldest)
+      }
+    }
+    const outputName = `cutout-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.png`
+    const outputPath = join(outputsRoot, outputName)
+    await writeTransparentPng(input, outputPath, mask)
+    const label = name.trim().slice(0, 100) || `${inputName.replace(/\.[^.]+$/, '')}-بدون-خلفية`
+    const item = await addLibraryImage(outputName, label, 'background')
+    return {
+      ok: true,
+      imageUrl: `/api/outputs/${encodeURIComponent(outputName)}`,
+      item,
+      name: label,
+      width: mask.width,
+      height: mask.height,
+      durationMs: mask.durationMs,
+      modelId: model.id,
+      modelName: model.name,
+      refineEdges
+    }
+  } catch (error) {
+    return reply.code(500).send({ message: `تعذر تفريغ الخلفية: ${error instanceof Error ? error.message : 'خطأ غير معروف'}`.slice(0, 700) })
+  } finally {
+    runningBackgroundRemoval = false
+  }
+})
+
 app.post<{ Body: { prompt: string } }>('/api/translate', async (request, reply) => {
   const prompt = request.body?.prompt?.trim()
   if (!prompt) return reply.code(400).send({ message: 'اكتب وصف الصورة أولاً.' })
@@ -652,7 +788,7 @@ app.post<{ Body: { imageData?: string; imageUrl?: string; name?: string; source?
     if (!validImageFile(fileName)) return reply.code(400).send({ message: 'مسار صورة غير صالح.' })
     try { await stat(join(outputsRoot, fileName)) } catch { return reply.code(404).send({ message: 'لم يتم العثور على ملف الصورة.' }) }
   } else return reply.code(400).send({ message: 'أرسل صورة مدعومة أو اختر نتيجة محلية.' })
-  const safeSource: LibraryItem['source'] = ['generated', 'imported', 'edited', 'enhanced', 'print'].includes(source) ? source : 'imported'
+  const safeSource: LibraryItem['source'] = ['generated', 'imported', 'edited', 'enhanced', 'print', 'background'].includes(source) ? source : 'imported'
   return { item: await addLibraryImage(fileName, name, safeSource) }
 })
 

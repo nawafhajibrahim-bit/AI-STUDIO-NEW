@@ -25,6 +25,8 @@ describe('background removal model selection', () => {
       expect(model.url).toMatch(/^https:\/\/huggingface\.co\/onnx-community\//)
       expect(model.sha256).toMatch(/^[a-f0-9]{64}$/)
       expect(model.size).toBeGreaterThan(0)
+      expect(model.license).toBe('MIT')
+      expect(model.licenseUrl).toContain('ZhengPeng7/BiRefNet')
     }
   })
 })
